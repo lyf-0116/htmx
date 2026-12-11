@@ -699,6 +699,8 @@ var htmx = (function() {
    * @property {boolean} [boosted]
    * @property {OnHandler[]} [onHandlers]
    * @property {number} [timeout]
+ * @property {Set<number>} [pollTimers]
+ * @property {IntersectionObserver[]} [intersectionObservers]
    * @property {ListenerInfo[]} [listenerInfos]
    * @property {boolean} [cancelled]
    * @property {boolean} [triggeredOnce]
@@ -1663,11 +1665,22 @@ var htmx = (function() {
     if (internalData.timeout) {
       clearTimeout(internalData.timeout)
     }
+    if (internalData.pollTimers) {
+      internalData.pollTimers.forEach(function(timer) {
+        clearTimeout(timer)
+      })
+      internalData.pollTimers.clear()
+    }
     if (internalData.listenerInfos) {
       forEach(internalData.listenerInfos, function(info) {
         if (info.on) {
           removeEventListenerImpl(info.on, info.trigger, info.listener)
         }
+      })
+    }
+    if (internalData.intersectionObservers) {
+      forEach(internalData.intersectionObservers, function(observer) {
+        observer.disconnect()
       })
     }
     deInitOnHandlers(element)
@@ -2413,17 +2426,26 @@ var htmx = (function() {
    */
   function processPolling(elt, handler, spec) {
     const nodeData = getInternalData(elt)
-    nodeData.timeout = getWindow().setTimeout(function() {
-      if (bodyContains(elt) && nodeData.cancelled !== true) {
-        if (!maybeFilterEvent(spec, elt, makeEvent('hx:poll:trigger', {
-          triggerSpec: spec,
-          target: elt
-        }))) {
-          handler(elt)
+    if (nodeData.pollTimers == null) {
+      nodeData.pollTimers = new Set()
+    }
+    const schedulePoll = function() {
+      const timer = getWindow().setTimeout(function() {
+        nodeData.pollTimers.delete(timer)
+        if (bodyContains(elt) && nodeData.cancelled !== true) {
+          if (!maybeFilterEvent(spec, elt, makeEvent('hx:poll:trigger', {
+            triggerSpec: spec,
+            target: elt
+          }))) {
+            handler(elt)
+          }
+          schedulePoll()
         }
-        processPolling(elt, handler, spec)
-      }
-    }, spec.pollInterval)
+      }, spec.pollInterval)
+      nodeData.pollTimers.add(timer)
+      nodeData.timeout = timer
+    }
+    schedulePoll()
   }
 
   /**
@@ -2777,7 +2799,12 @@ var htmx = (function() {
           }
         }
       }, observerOptions)
-      observer.observe(asElement(elt))
+      const observedElement = asElement(elt)
+      if (nodeData.intersectionObservers == null) {
+        nodeData.intersectionObservers = []
+      }
+      nodeData.intersectionObservers.push(observer)
+      observer.observe(observedElement)
       addEventListener(asElement(elt), handler, nodeData, triggerSpec)
     } else if (!nodeData.firstInitCompleted && triggerSpec.trigger === 'load') {
       if (!maybeFilterEvent(triggerSpec, elt, makeEvent('load', { elt }))) {
@@ -2932,9 +2959,19 @@ var htmx = (function() {
     // need to handle both click and focus in:
     //   focusin - in case someone tabs in to a button and hits the space bar
     //   click - on OSX buttons do not focus on click see https://bugs.webkit.org/show_bug.cgi?id=13724
-    elt.addEventListener('click', maybeSetLastButtonClicked)
-    elt.addEventListener('focusin', maybeSetLastButtonClicked)
-    elt.addEventListener('focusout', maybeUnsetLastButtonClicked)
+    const nodeData = getInternalData(elt)
+    if (nodeData.listenerInfos == null) {
+      nodeData.listenerInfos = []
+    }
+    const listenerInfos = [
+      { trigger: 'click', listener: maybeSetLastButtonClicked, on: elt },
+      { trigger: 'focusin', listener: maybeSetLastButtonClicked, on: elt },
+      { trigger: 'focusout', listener: maybeUnsetLastButtonClicked, on: elt }
+    ]
+    forEach(listenerInfos, function(info) {
+      nodeData.listenerInfos.push(info)
+      elt.addEventListener(info.trigger, info.listener)
+    })
   }
 
   /**
@@ -4307,6 +4344,28 @@ var htmx = (function() {
     })
   }
 
+  const targetRequestVersions = new WeakMap()
+  let targetRequestVersionSerial = 0
+
+  /**
+   * @param {Element} target
+   * @returns {number}
+   */
+  function beginTargetRequestVersion(target) {
+    const version = ++targetRequestVersionSerial
+    targetRequestVersions.set(target, version)
+    return version
+  }
+
+  /**
+   * @param {Element} target
+   * @param {number} version
+   * @returns {boolean}
+   */
+  function isLatestTargetRequest(target, version) {
+    return targetRequestVersions.get(target) === version
+  }
+
   /**
    * @param {HttpVerb} verb
    * @param {string} path
@@ -4692,6 +4751,7 @@ var htmx = (function() {
     })
     triggerEvent(elt, 'htmx:beforeSend', responseInfo)
     const params = useUrlParams ? null : encodeParamsForBody(xhr, elt, filteredFormData)
+    responseInfo.requestVersion = beginTargetRequestVersion(target)
     xhr.send(params)
     return promise
   }
@@ -4857,6 +4917,12 @@ var htmx = (function() {
     let target = responseInfo.target
     const etc = responseInfo.etc
     const responseInfoSelect = responseInfo.select
+
+    if (responseInfo.requestVersion != null &&
+      !isLatestTargetRequest(responseInfo.target, responseInfo.requestVersion)) {
+      responseInfo.stale = true
+      return
+    }
 
     if (!triggerEvent(elt, 'htmx:beforeOnLoad', responseInfo)) return
 
@@ -5329,6 +5395,8 @@ var htmx = (function() {
  * @property {boolean} [failed]
  * @property {boolean} [successful]
  * @property {boolean} [keepIndicators]
+ * @property {number} [requestVersion]
+ * @property {boolean} [stale]
  */
 
 /**
